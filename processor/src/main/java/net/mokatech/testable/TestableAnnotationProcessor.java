@@ -1,20 +1,10 @@
 package net.mokatech.testable;
 
-import com.sun.source.tree.AnnotationTree;
-import com.sun.source.tree.ClassTree;
-import com.sun.source.tree.CompilationUnitTree;
-import com.sun.source.tree.ImportTree;
-import com.sun.source.tree.MethodTree;
-import com.sun.source.tree.ParameterizedTypeTree;
-import com.sun.source.tree.Tree;
-import com.sun.source.tree.VariableTree;
-import com.sun.source.util.TreePath;
-import com.sun.source.util.TreePathScanner;
-import com.sun.source.util.Trees;
 import net.mokatech.testable.api.Testable;
 import net.mokatech.testable.api.TestableInterface;
 
 import javax.annotation.processing.*;
+import javax.lang.model.AnnotatedConstruct;
 import javax.lang.model.SourceVersion;
 import javax.lang.model.element.*;
 import javax.lang.model.type.*;
@@ -66,9 +56,6 @@ public class TestableAnnotationProcessor extends AbstractProcessor {
     /** Set via -Dtestable.verbose=true/false */
     private boolean verbose;
 
-    /** Null when the compiler is not javac: misplaced annotations are then not reported. */
-    private Trees trees;
-
     @Override
     public SourceVersion getSupportedSourceVersion() {
         return SourceVersion.latestSupported();
@@ -85,19 +72,12 @@ public class TestableAnnotationProcessor extends AbstractProcessor {
         // -Atestable.verbose without a value enables it too
         Map<String, String> options = processingEnv.getOptions();
         this.verbose = options.containsKey(VERBOSE_OPTION) && !"false".equalsIgnoreCase(options.get(VERBOSE_OPTION));
-        try {
-            this.trees = Trees.instance(processingEnv);
-        } catch (IllegalArgumentException e) {
-            messager.printMessage(Diagnostic.Kind.WARNING, "Testable requires javac to check where @Testable is used: misplaced annotations will not be reported");
-        }
     }
 
     @Override
     public boolean process(Set<? extends TypeElement> annotations, RoundEnvironment roundEnv) {
         // Validate that the @Testable annotation is used only at valid places
-        if (trees != null) {
-            new UsageValidator().validate(roundEnv.getRootElements());
-        }
+        new UsageValidator().validate(roundEnv.getRootElements());
         sourceClasses(ElementFilter.typesIn(roundEnv.getRootElements())).forEach(type -> sourceClasses.add(type.getQualifiedName().toString()));
 
         // Find candidates to processing, in the list of deferred types, or in the types processed in the current round
@@ -497,14 +477,23 @@ public class TestableAnnotationProcessor extends AbstractProcessor {
 
     /**
      * Whether the method is added by the compiler (enum values/valueOf, record accessors, equals, hashCode and toString).
-     * javac reports the implicit record members as explicit, but they have no syntax tree.
+     * javac reports the implicit record members as explicit.
      */
     private boolean isImplicit(ExecutableElement method) {
         if (elementUtils.getOrigin(method) != Elements.Origin.EXPLICIT) {
             return true;
         }
-        Element owner = method.getEnclosingElement();
-        return owner.getKind() == ElementKind.RECORD && trees != null && trees.getTree(owner) != null && trees.getTree(method) == null;
+        // The language model cannot tell the implicit equals, hashCode, toString and accessors of records from explicit ones:
+        // they are all left out. They are public anyway, and the record components are covered by their fields
+        return method.getEnclosingElement().getKind() == ElementKind.RECORD
+                && (isObjectMethod(method) || elementUtils.recordComponentFor(method) != null);
+    }
+
+    private boolean isObjectMethod(ExecutableElement method) {
+        String name = method.getSimpleName().toString();
+        List<? extends VariableElement> parameters = method.getParameters();
+        return ((name.equals("hashCode") || name.equals("toString")) && parameters.isEmpty())
+                || (name.equals("equals") && parameters.size() == 1 && isJavaLangObject(parameters.get(0).asType()));
     }
 
     // ------------------------------------------------------------------------
@@ -519,7 +508,7 @@ public class TestableAnnotationProcessor extends AbstractProcessor {
         }
 
         TypeMirror returnType = method.getReturnType();
-        List<TypeMirror> parameterTypes = method.getParameters().stream().map(VariableElement::asType).collect(Collectors.toList());
+        List<TypeMirror> parameterTypes = method.getParameters().stream().map(VariableElement::asType).toList();
         // Parameters keep their own types: the agent finds the method by its erased parameter types
         if (isUnreferenceable(returnType, packageElement)) {
             messager.printMessage(Diagnostic.Kind.NOTE, "Method return type " + returnType + " is not accessible from the Testable interface, method ignored", method);
@@ -752,154 +741,157 @@ public class TestableAnnotationProcessor extends AbstractProcessor {
     // ------------------------------------------------------------------------
 
     /**
-     * Reports the misplaced @Testable annotations as errors. Works on the syntax trees, the only place where the type-use annotations of
-     * parameters, constructors and method bodies can be seen.
+     * Reports the misplaced @Testable annotations as errors. Relies on the language model only, so that it works with any compiler.
+     * Some type-use annotations are not visible there: on constructors, and within method, constructor and initializer bodies
+     * (local variables, casts, {@code new}, local and anonymous classes...). They are not reported, and have no effect.
      */
-    private final class UsageValidator extends TreePathScanner<Void, Void> {
+    private final class UsageValidator {
 
         private static final String ALLOWED = "@Testable is only allowed on packages, classes, records, enums, non-static fields and methods, the types of these fields and methods, and superclasses";
 
-        /**
-         * Errors by annotation position. The canonical constructor generated for a record repeats the annotations of its components:
-         * an annotation allowed at one of its occurrences is allowed.
-         */
-        private final Map<Long, Map.Entry<AnnotationTree, String>> errors = new LinkedHashMap<>();
-        private final Set<Long> allowed = new HashSet<>();
+        /** Errors already reported, by element: a declaration annotation may also show on the declared type. */
+        private final Map<Element, Set<String>> reported = new HashMap<>();
 
         void validate(Set<? extends Element> roots) {
-            Set<CompilationUnitTree> units = new LinkedHashSet<>();
-            for (Element root : roots) {
-                TreePath path = trees.getPath(root);
-                if (path != null) {
-                    units.add(path.getCompilationUnit());
+            reported.clear();
+            ElementFilter.typesIn(roots).forEach(this::validateType);
+        }
+
+        private void validateType(TypeElement type) {
+            if (hasTestable(type)) {
+                report(type, classMisuse(type));
+            }
+
+            // Allowed on the superclass itself (class Foo extends @Testable Bar), but not within its type arguments
+            if (type.getSuperclass().getKind() == TypeKind.DECLARED) {
+                DeclaredType superclass = (DeclaredType) type.getSuperclass();
+                if (isAnnotated(superclass.getEnclosingType()) || superclass.getTypeArguments().stream().anyMatch(this::isAnnotated)) {
+                    reportOnClause(type, ALLOWED);
+                } else if (hasTestable(superclass)) {
+                    reportOnClause(type, classMisuse(type));
                 }
             }
-            for (CompilationUnitTree unit : units) {
-                errors.clear();
-                allowed.clear();
-                scan(unit, null);
-                errors.forEach((position, error) -> {
-                    if (!allowed.contains(position)) {
-                        trees.printMessage(Diagnostic.Kind.ERROR, error.getValue(), error.getKey(), unit);
+            if (type.getInterfaces().stream().anyMatch(this::isAnnotated)) {
+                reportOnClause(type, ALLOWED);
+            }
+            validateTypeParameters(type.getTypeParameters());
+
+            for (Element member : type.getEnclosedElements()) {
+                switch (member.getKind()) {
+                    case FIELD:
+                        if (hasTestable(member) || isAnnotated(member.asType())) {
+                            report(member, memberMisuse(member, "fields"));
+                        }
+                        break;
+                    case ENUM_CONSTANT:
+                        if (hasTestable(member)) {
+                            report(member, "@Testable is not allowed on enum constants");
+                        }
+                        break;
+                    case METHOD:
+                        ExecutableElement method = (ExecutableElement) member;
+                        if (hasTestable(method) || isAnnotated(method.getReturnType())) {
+                            report(method, memberMisuse(method, "methods"));
+                        }
+                        validateSignature(method, false);
+                        break;
+                    case CONSTRUCTOR:
+                        ExecutableElement constructor = (ExecutableElement) member;
+                        if (hasTestable(constructor) || isAnnotated(constructor.getReturnType())) {
+                            report(constructor, "@Testable is not allowed on constructors");
+                        }
+                        // The canonical constructor of a record repeats the annotations of its components
+                        validateSignature(constructor, isCanonicalConstructor(constructor));
+                        break;
+                    default:
+                        if (member instanceof TypeElement) {
+                            validateType((TypeElement) member);
+                        }
+                        break;
+                }
+            }
+        }
+
+        /** Parameters, exceptions, receiver and type parameters of a method or a constructor. */
+        private void validateSignature(ExecutableElement executable, boolean skipParameters) {
+            if (!skipParameters) {
+                for (VariableElement parameter : executable.getParameters()) {
+                    if (hasTestable(parameter) || isAnnotated(parameter.asType())) {
+                        report(parameter, "@Testable is not allowed on parameters and local variables");
                     }
-                });
-            }
-        }
-
-        @Override
-        public Void visitAnnotation(AnnotationTree annotation, Void unused) {
-            if (isTestable(annotation)) {
-                long position = trees.getSourcePositions().getStartPosition(getCurrentPath().getCompilationUnit(), annotation);
-                String error = misuse(getCurrentPath().getParentPath());
-                if (error == null) {
-                    allowed.add(position);
-                } else {
-                    errors.putIfAbsent(position, Map.entry(annotation, error));
                 }
             }
-            return super.visitAnnotation(annotation, unused);
+            if (executable.getThrownTypes().stream().anyMatch(this::isAnnotated)
+                    || (executable.getReceiverType() != null && isAnnotated(executable.getReceiverType()))) {
+                reportOnClause(executable, ALLOWED);
+            }
+            validateTypeParameters(executable.getTypeParameters());
         }
 
-        private boolean isTestable(AnnotationTree annotation) {
-            Element element = trees.getElement(new TreePath(getCurrentPath(), annotation.getAnnotationType()));
-            if (element instanceof TypeElement) {
-                return ((TypeElement) element).getQualifiedName().contentEquals(TESTABLE);
+        private void validateTypeParameters(List<? extends TypeParameterElement> parameters) {
+            for (TypeParameterElement parameter : parameters) {
+                if (hasTestable(parameter) || hasTestable(parameter.asType()) || parameter.getBounds().stream().anyMatch(this::isAnnotated)) {
+                    report(parameter, ALLOWED);
+                }
             }
-            // Annotations in method bodies are not attributed yet: resolve their name through the imports
-            String name = annotation.getAnnotationType().toString();
-            if (name.equals(TESTABLE)) {
-                return true;
-            }
-            if (!name.equals(Testable.class.getSimpleName())) {
+        }
+
+        private boolean isCanonicalConstructor(ExecutableElement constructor) {
+            Element owner = constructor.getEnclosingElement();
+            if (owner.getKind() != ElementKind.RECORD) {
                 return false;
             }
-            String packageName = Testable.class.getPackageName();
-            CompilationUnitTree unit = getCurrentPath().getCompilationUnit();
-            return (unit.getPackageName() != null && unit.getPackageName().toString().equals(packageName))
-                    || unit.getImports().stream()
-                           .filter(anImport -> !anImport.isStatic())
-                           .map(ImportTree::getQualifiedIdentifier)
-                           .map(Tree::toString)
-                           .anyMatch(imported -> imported.equals(TESTABLE) || imported.equals(packageName + ".*"));
+            List<? extends RecordComponentElement> components = ((TypeElement) owner).getRecordComponents();
+            List<? extends VariableElement> parameters = constructor.getParameters();
+            return components.size() == parameters.size()
+                    && IntStream.range(0, parameters.size())
+                                .allMatch(i -> processingEnv.getTypeUtils().isSameType(
+                                        processingEnv.getTypeUtils().erasure(components.get(i).asType()),
+                                        processingEnv.getTypeUtils().erasure(parameters.get(i).asType())));
         }
 
-        /** The error for an annotation found under the given tree, or null if it is allowed there. */
-        private String misuse(TreePath parent) {
-            switch (parent.getLeaf().getKind()) {
-                case PACKAGE:
-                    return null;
-                case MODIFIERS:
-                    return declarationMisuse(parent.getParentPath());
-                case ANNOTATED_TYPE:
-                    // A type-use annotation: allowed anywhere in the type of a field or the return type of a method, and on the superclass itself
-                    TreePath type = parent;
-                    boolean inArgument = false;
-                    while (isTypeTree(type.getParentPath().getLeaf())) {
-                        Tree enclosing = type.getParentPath().getLeaf();
-                        inArgument |= enclosing.getKind() != Tree.Kind.ANNOTATED_TYPE
-                                && !(enclosing instanceof ParameterizedTypeTree && ((ParameterizedTypeTree) enclosing).getType() == type.getLeaf());
-                        type = type.getParentPath();
-                    }
-                    TreePath declaration = type.getParentPath();
-                    Tree owner = declaration.getLeaf();
-                    if (owner instanceof ClassTree && ((ClassTree) owner).getExtendsClause() == type.getLeaf() && !inArgument) {
-                        return declarationMisuse(declaration);
-                    }
-                    if ((owner instanceof VariableTree && ((VariableTree) owner).getType() == type.getLeaf())
-                            || (owner instanceof MethodTree && ((MethodTree) owner).getReturnType() == type.getLeaf())) {
-                        return declarationMisuse(declaration);
-                    }
-                    return ALLOWED;
-                default:
-                    return ALLOWED;
+        /** Whether the type, or any type it is built from, is annotated with @Testable. */
+        private boolean isAnnotated(TypeMirror type) {
+            return anyMatch(type, this::hasTestable);
+        }
+
+        private boolean hasTestable(AnnotatedConstruct construct) {
+            return testableAnnotation(construct) != null;
+        }
+
+        private AnnotationMirror testableAnnotation(AnnotatedConstruct construct) {
+            for (AnnotationMirror annotation : construct.getAnnotationMirrors()) {
+                if (((TypeElement) annotation.getAnnotationType().asElement()).getQualifiedName().contentEquals(TESTABLE)) {
+                    return annotation;
+                }
+            }
+            return null;
+        }
+
+        /** Reports an error about the element itself, on its @Testable declaration annotation if any. */
+        private void report(Element element, String error) {
+            report(element, error, testableAnnotation(element));
+        }
+
+        /** Reports an error about a clause of the element (extends, implements, throws...), on the element. */
+        private void reportOnClause(Element element, String error) {
+            report(element, error, null);
+        }
+
+        /** Reports each error once per element: a declaration annotation also shows on the declared type. */
+        private void report(Element element, String error, AnnotationMirror annotation) {
+            if (error != null && reported.computeIfAbsent(element, e -> new HashSet<>()).add(error)) {
+                if (annotation == null) {
+                    messager.printMessage(Diagnostic.Kind.ERROR, error, element);
+                } else {
+                    messager.printMessage(Diagnostic.Kind.ERROR, error, element, annotation);
+                }
             }
         }
 
-        private boolean isTypeTree(Tree tree) {
-            switch (tree.getKind()) {
-                case ANNOTATED_TYPE:
-                case PARAMETERIZED_TYPE:
-                case ARRAY_TYPE:
-                case EXTENDS_WILDCARD:
-                case SUPER_WILDCARD:
-                case UNBOUNDED_WILDCARD:
-                    return true;
-                default:
-                    return false;
-            }
-        }
-
-        private String declarationMisuse(TreePath declaration) {
-            // Null for the declarations of method bodies, which are not entered yet
-            Element element = trees.getElement(declaration);
-            switch (declaration.getLeaf().getKind()) {
-                case CLASS:
-                case INTERFACE:
-                case ENUM:
-                case RECORD:
-                case ANNOTATION_TYPE:
-                    String unsupported = unsupportedClass((TypeElement) element);
-                    return unsupported == null ? null : "@Testable is not supported on " + unsupported;
-                case VARIABLE:
-                    // Record components are compiled into fields
-                    if (element == null || (element.getKind() != ElementKind.FIELD && element.getKind() != ElementKind.ENUM_CONSTANT && element.getKind() != ElementKind.RECORD_COMPONENT)) {
-                        return "@Testable is not allowed on parameters and local variables";
-                    }
-                    if (element.getKind() == ElementKind.ENUM_CONSTANT) {
-                        return "@Testable is not allowed on enum constants";
-                    }
-                    return memberMisuse(element, "fields");
-                case METHOD:
-                    if (element == null) {
-                        return "@Testable is not supported on the members of local and anonymous classes";
-                    }
-                    if (element.getKind() == ElementKind.CONSTRUCTOR) {
-                        return "@Testable is not allowed on constructors";
-                    }
-                    return memberMisuse(element, "methods");
-                default:
-                    return ALLOWED;
-            }
+        private String classMisuse(TypeElement type) {
+            String unsupported = unsupportedClass(type);
+            return unsupported == null ? null : "@Testable is not supported on " + unsupported;
         }
 
         private String memberMisuse(Element member, String kind) {
