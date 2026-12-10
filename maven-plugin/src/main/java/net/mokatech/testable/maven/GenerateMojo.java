@@ -1,61 +1,80 @@
 package net.mokatech.testable.maven;
 
 import net.mokatech.testable.TestableAnnotationProcessor;
-import org.apache.maven.artifact.DependencyResolutionRequiredException;
+import net.mokatech.testable.TestableReport;
+import org.apache.maven.artifact.Artifact;
+import org.apache.maven.execution.MavenSession;
+import org.apache.maven.model.Plugin;
+import org.apache.maven.model.PluginExecution;
 import org.apache.maven.plugin.AbstractMojo;
+import org.apache.maven.plugin.BuildPluginManager;
+import org.apache.maven.plugin.MojoExecution;
 import org.apache.maven.plugin.MojoExecutionException;
 import org.apache.maven.plugin.MojoFailureException;
+import org.apache.maven.plugin.descriptor.MojoDescriptor;
+import org.apache.maven.plugin.descriptor.Parameter;
+import org.apache.maven.plugin.descriptor.PluginDescriptor;
+import org.apache.maven.plugins.annotations.Component;
 import org.apache.maven.plugins.annotations.LifecyclePhase;
 import org.apache.maven.plugins.annotations.Mojo;
-import org.apache.maven.plugins.annotations.Parameter;
 import org.apache.maven.plugins.annotations.ResolutionScope;
 import org.apache.maven.project.MavenProject;
+import org.codehaus.plexus.configuration.PlexusConfiguration;
+import org.codehaus.plexus.util.xml.Xpp3Dom;
 
-import javax.tools.Diagnostic;
-import javax.tools.DiagnosticListener;
-import javax.tools.JavaCompiler;
-import javax.tools.JavaFileObject;
-import javax.tools.StandardJavaFileManager;
-import javax.tools.ToolProvider;
 import java.io.File;
 import java.io.IOException;
-import java.nio.charset.Charset;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
-import java.util.Locale;
+import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 /**
  * Generates the Testable interfaces from the main sources, and adds them to the test sources.
  * <p>
- * Runs javac in annotation-processing-only mode with the Testable processor alone, so the application's own processors and
- * its main compilation are left untouched, and the interfaces never reach {@code target/classes}.
+ * Runs the project's own {@code maven-compiler-plugin} ({@code compile} goal), with its own configuration (compiler, JDK toolchain,
+ * release, arguments...), so that the main sources are processed as they are compiled. Only the annotation processing is changed:
+ * the Testable processor runs alone, in annotation-processing-only mode, so the application's own processors and its main compilation
+ * are left untouched, and the interfaces never reach {@code target/classes}.
+ * <p>
+ * Only the Testable processor's own errors fail the generation: it tells them through a report file, whatever the compiler and wherever it runs.
+ * The compiler's own errors come from what this pass does not see (e.g. the types that Lombok generates in memory), and are tolerated.
  */
 @Mojo(name = "generate", defaultPhase = LifecyclePhase.GENERATE_TEST_SOURCES, requiresDependencyResolution = ResolutionScope.COMPILE, threadSafe = true)
 public class GenerateMojo extends AbstractMojo {
 
-    @Parameter(defaultValue = "${project}", readonly = true, required = true)
+    private static final String COMPILER_PLUGIN = "org.apache.maven.plugins:maven-compiler-plugin";
+    private static final String MAIN_EXECUTION = "default-compile";
+    /** Distinct from the main compilation, so that its incremental build state is left untouched. */
+    private static final String EXECUTION_ID = "testable-generate";
+    private static final String PROCESSOR = "net.mokatech.testable:processor";
+
+    @org.apache.maven.plugins.annotations.Parameter(defaultValue = "${project}", readonly = true, required = true)
     private MavenProject project;
 
+    @org.apache.maven.plugins.annotations.Parameter(defaultValue = "${session}", readonly = true, required = true)
+    private MavenSession session;
+
+    @org.apache.maven.plugins.annotations.Parameter(defaultValue = "${plugin}", readonly = true, required = true)
+    private PluginDescriptor plugin;
+
+    @Component
+    private BuildPluginManager pluginManager;
+
     /** Where the interfaces are generated. Must not be {@code generated-test-sources/test-annotations}, which testCompile empties. */
-    @Parameter(defaultValue = "${project.build.directory}/generated-test-sources/testable", required = true)
+    @org.apache.maven.plugins.annotations.Parameter(defaultValue = "${project.build.directory}/generated-test-sources/testable", required = true)
     private File outputDirectory;
 
-    @Parameter(property = "maven.compiler.release")
-    private String release;
-
-    @Parameter(defaultValue = "${project.build.sourceEncoding}")
-    private String encoding;
-
-    @Parameter(property = "testable.skip", defaultValue = "false")
+    @org.apache.maven.plugins.annotations.Parameter(property = "testable.skip", defaultValue = "false")
     private boolean skip;
 
     /** Also reports each generated interface. */
-    @Parameter(property = "testable.verbose", defaultValue = "false")
+    @org.apache.maven.plugins.annotations.Parameter(property = "testable.verbose", defaultValue = "false")
     private boolean verbose;
 
     @Override
@@ -64,98 +83,221 @@ public class GenerateMojo extends AbstractMojo {
             getLog().info("Skipping Testable interfaces generation");
             return;
         }
-
-        List<File> sources = findSources();
-        if (sources.isEmpty()) {
-            getLog().info("No sources to process");
-            return;
+        Plugin compilerPlugin = project.getPlugin(COMPILER_PLUGIN);
+        if (compilerPlugin == null) {
+            throw new MojoExecutionException("The Testable interfaces are generated by the project's " + COMPILER_PLUGIN + ", which is not part of the build");
         }
 
-        JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
-        if (compiler == null) {
-            throw new MojoExecutionException("No Java compiler available: Maven must run on a JDK");
-        }
-
-        // Start from scratch, so that interfaces of deleted or no longer testable classes do not linger
+        // Start from scratch, so that interfaces of deleted or no longer testable classes do not linger, and a previous report is never read
+        // Working directory: the compiler's (empty) output directory, and the processor's report
+        Path workDirectory = Path.of(project.getBuild().getDirectory(), "testable");
+        Path report = workDirectory.resolve("report.txt");
+        Path classes = workDirectory.resolve("classes");
         try {
             deleteRecursively(outputDirectory.toPath());
+            deleteRecursively(classes);
+            Files.deleteIfExists(report);
             Files.createDirectories(outputDirectory.toPath());
+            Files.createDirectories(classes);
         } catch (IOException e) {
-            throw new MojoExecutionException("Cannot prepare " + outputDirectory, e);
+            throw new MojoExecutionException("Cannot prepare " + outputDirectory + " and " + workDirectory, e);
         }
 
-        DiagnosticListener<JavaFileObject> listener = this::log;
-        Charset charset = encoding == null ? null : Charset.forName(encoding);
-        boolean success;
-        try (StandardJavaFileManager fileManager = compiler.getStandardFileManager(listener, Locale.getDefault(), charset)) {
-            JavaCompiler.CompilationTask task = compiler.getTask(null, fileManager, listener, options(), null, fileManager.getJavaFileObjectsFromFiles(sources));
-            // An explicit processor disables discovery: the application's own processors (Lombok...) do not run again
-            task.setProcessors(List.of(new TestableAnnotationProcessor()));
-            success = task.call();
-        } catch (IOException e) {
-            throw new MojoExecutionException("Error while generating the Testable interfaces", e);
+        MojoDescriptor compile;
+        try {
+            compile = pluginManager.loadPlugin(compilerPlugin, project.getRemotePluginRepositories(), session.getRepositorySession()).getMojo("compile");
+        } catch (Exception e) {
+            throw new MojoExecutionException("Cannot load " + COMPILER_PLUGIN, e);
         }
-        if (!success) {
-            throw new MojoFailureException("Testable interfaces generation failed, see the errors above");
+        if (compile == null) {
+            throw new MojoExecutionException(COMPILER_PLUGIN + " " + compilerPlugin.getVersion() + " has no compile goal");
+        }
+        MojoExecution execution = new MojoExecution(compile, EXECUTION_ID);
+        execution.setConfiguration(configuration(compilerPlugin, compile, classes, report));
+
+        // The compile goal adds its generated sources directory to the main sources, and makes its output directory the project artifact's file
+        // (unset meanwhile, so that it does not warn about overwriting it)
+        File artifactFile = project.getArtifact().getFile();
+        Set<String> compileSourceRoots = new HashSet<>(project.getCompileSourceRoots());
+        Set<String> testCompileSourceRoots = new HashSet<>(project.getTestCompileSourceRoots());
+        project.getArtifact().setFile(null);
+        try {
+            pluginManager.executeMojo(session, execution);
+        } catch (Exception e) {
+            throw new MojoExecutionException("Error while generating the Testable interfaces", e);
+        } finally {
+            project.getArtifact().setFile(artifactFile);
+            removeAddedRoots(project.getCompileSourceRoots(), compileSourceRoots, "removeCompileSourceRoot");
+            removeAddedRoots(project.getTestCompileSourceRoots(), testCompileSourceRoots, "removeTestCompileSourceRoot");
+        }
+
+        // Only the processor's errors fail the generation, whatever the compiler and its diagnostic codes
+        if (!Files.isRegularFile(report)) {
+            throw new MojoFailureException("The Testable processor did not run to completion, see the compiler errors above");
+        }
+        TestableReport result;
+        try {
+            result = TestableReport.read(report);
+        } catch (IOException e) {
+            throw new MojoExecutionException("Cannot read the Testable report " + report, e);
+        }
+        if (result.unresolved() > 0) {
+            // The main compilation succeeded: the compiler's errors come from what this pass does not see
+            getLog().warn(result.unresolved() + " member(s) or type(s) could not be resolved and are not exposed, see the warnings above. The compiler errors that"
+                    + " come with them do not fail the generation. Expected for the types that processors such as Lombok generate in memory."
+                    + " Otherwise, check that the main sources were compiled first");
+        }
+        if (!result.errors().isEmpty()) {
+            throw new MojoFailureException("Testable interfaces generation failed:\n" + String.join("\n", result.errors()));
         }
 
         project.addTestCompileSourceRoot(outputDirectory.getAbsolutePath());
     }
 
-    private List<File> findSources() throws MojoExecutionException {
-        List<File> sources = new ArrayList<>();
-        for (String root : project.getCompileSourceRoots()) {
-            Path rootPath = Path.of(root);
-            if (!Files.isDirectory(rootPath)) {
-                continue;
-            }
-            try (Stream<Path> files = Files.walk(rootPath)) {
-                files.filter(file -> file.toString().endsWith(".java"))
-                     .map(Path::toFile)
-                     .forEach(sources::add);
-            } catch (IOException e) {
-                throw new MojoExecutionException("Cannot list the sources of " + root, e);
+    // ------------------------------------------------------------------------
+    // Configuration of the compile goal
+    // ------------------------------------------------------------------------
+
+    /**
+     * The configuration of the main compilation, as Maven computes it: the goal's defaults, overridden by the plugin's configuration,
+     * itself overridden by the default-compile execution's one. Then, only the annotation processing is changed.
+     */
+    private Xpp3Dom configuration(Plugin compilerPlugin, MojoDescriptor compile, Path classes, Path report) throws MojoExecutionException {
+        Xpp3Dom configuration = toXpp3Dom(compile.getMojoConfiguration());
+        configuration = merge((Xpp3Dom) compilerPlugin.getConfiguration(), configuration);
+        PluginExecution mainExecution = compilerPlugin.getExecutionsAsMap().get(MAIN_EXECUTION);
+        if (mainExecution != null) {
+            configuration = merge((Xpp3Dom) mainExecution.getConfiguration(), configuration);
+        }
+
+        // The plugin-level configuration may hold parameters of the other goals (testCompile)
+        Set<String> parameters = new HashSet<>();
+        for (Parameter parameter : compile.getParameters()) {
+            parameters.add(parameter.getName());
+            if (parameter.getAlias() != null) {
+                parameters.add(parameter.getAlias());
             }
         }
-        return sources;
+        for (int i = configuration.getChildCount() - 1; i >= 0; i--) {
+            if (!parameters.contains(configuration.getChild(i).getName())) {
+                configuration.removeChild(i);
+            }
+        }
+
+        // Annotation processing only, with the Testable processor alone
+        Artifact processor = plugin.getArtifactMap().get(PROCESSOR);
+        if (processor == null) {
+            throw new MojoExecutionException("Cannot find the Testable processor (" + PROCESSOR + ") among the plugin's dependencies");
+        }
+        Xpp3Dom path = element("path", null);
+        path.addChild(element("groupId", processor.getGroupId()));
+        path.addChild(element("artifactId", processor.getArtifactId()));
+        path.addChild(element("version", processor.getBaseVersion()));
+        override(configuration, parameters, "annotationProcessorPaths", null).addChild(path);
+        override(configuration, parameters, "annotationProcessors", null).addChild(element("annotationProcessor", TestableAnnotationProcessor.class.getName()));
+        override(configuration, parameters, "proc", "only");
+        override(configuration, parameters, "generatedSourcesDirectory", outputDirectory.getAbsolutePath());
+
+        // Nothing is compiled: an empty output directory, so that the compiler never considers the sources up to date
+        override(configuration, parameters, "outputDirectory", classes.toAbsolutePath().toString());
+        override(configuration, parameters, "skipMain", "false");
+
+        // The compiler's own errors are tolerated, and the processor's warnings must be shown
+        override(configuration, parameters, "failOnError", "false");
+        override(configuration, parameters, "failOnWarning", "false");
+        override(configuration, parameters, "showWarnings", "true");
+
+        Xpp3Dom compilerArgs = configuration.getChild("compilerArgs");
+        List<String> arguments = compilerArgs == null ? List.of()
+                : Stream.of(compilerArgs.getChildren()).map(Xpp3Dom::getValue).filter(value -> value != null).collect(Collectors.toList());
+        Xpp3Dom newCompilerArgs = override(configuration, parameters, "compilerArgs", null);
+        for (String argument : compilerArguments(arguments, report)) {
+            newCompilerArgs.addChild(element("arg", argument));
+        }
+        return configuration;
     }
 
-    private List<String> options() throws MojoExecutionException {
-        List<String> options = new ArrayList<>(List.of("-proc:only", "-s", outputDirectory.getAbsolutePath()));
-        try {
-            // Includes target/classes, so that already compiled main classes resolve too
-            options.add("-classpath");
-            options.add(String.join(File.pathSeparator, project.getCompileClasspathElements()));
-        } catch (DependencyResolutionRequiredException e) {
-            throw new MojoExecutionException("Cannot resolve the compile classpath", e);
+    /** The project's compiler arguments, without those about the processors it replaces, and the Testable processor's options. */
+    private List<String> compilerArguments(List<String> projectArguments, Path report) {
+        List<String> arguments = new ArrayList<>();
+        for (int i = 0; i < projectArguments.size(); i++) {
+            String argument = projectArguments.get(i).trim();
+            if (argument.equals("-processor") || argument.equals("-processorpath") || argument.equals("--processor-path")
+                    || argument.equals("--processor-module-path") || argument.equals("-s")) {
+                // With their value
+                i++;
+            } else if (!argument.startsWith("-Xplugin:") && !argument.startsWith("-proc:") && !argument.startsWith("-A")) {
+                arguments.add(argument);
+            }
         }
-        if (release != null && !release.isBlank()) {
-            options.add("--release");
-            options.add(release);
-        }
-        if (encoding != null) {
-            options.add("-encoding");
-            options.add(encoding);
-        }
+        arguments.add("-A" + TestableAnnotationProcessor.REPORT_OPTION + "=" + report.toAbsolutePath());
         if (verbose) {
-            options.add("-Atestable.verbose");
+            arguments.add("-A" + TestableAnnotationProcessor.VERBOSE_OPTION);
         }
-        return options;
+        return arguments;
     }
 
-    private void log(Diagnostic<? extends JavaFileObject> diagnostic) {
-        String location = diagnostic.getSource() == null ? "" : diagnostic.getSource().getName() + ":[" + diagnostic.getLineNumber() + "," + diagnostic.getColumnNumber() + "] ";
-        String message = location + diagnostic.getMessage(Locale.getDefault());
-        switch (diagnostic.getKind()) {
-            case ERROR:
-                getLog().error(message);
-                break;
-            case WARNING:
-            case MANDATORY_WARNING:
-                getLog().warn(message);
-                break;
-            default:
-                getLog().info(message);
+    /** Replaces the parameter's value: lists must not be merged element by element. */
+    private Xpp3Dom override(Xpp3Dom configuration, Set<String> parameters, String name, String value) throws MojoExecutionException {
+        if (!parameters.contains(name)) {
+            throw new MojoExecutionException(COMPILER_PLUGIN + " " + project.getPlugin(COMPILER_PLUGIN).getVersion() + " has no '" + name
+                    + "' parameter: this version is not supported by the Testable plugin");
+        }
+        for (int i = configuration.getChildCount() - 1; i >= 0; i--) {
+            if (configuration.getChild(i).getName().equals(name)) {
+                configuration.removeChild(i);
+            }
+        }
+        Xpp3Dom element = element(name, value);
+        configuration.addChild(element);
+        return element;
+    }
+
+    private static Xpp3Dom element(String name, String value) {
+        Xpp3Dom element = new Xpp3Dom(name);
+        element.setValue(value);
+        return element;
+    }
+
+    /** Merges copies: Xpp3Dom.mergeXpp3Dom modifies the dominant one. */
+    private static Xpp3Dom merge(Xpp3Dom dominant, Xpp3Dom recessive) {
+        if (dominant == null) {
+            return recessive;
+        }
+        return Xpp3Dom.mergeXpp3Dom(new Xpp3Dom(dominant), recessive);
+    }
+
+    /** The goal's defaults, with their expressions (e.g. ${maven.compiler.release}) and default-value attributes. */
+    private static Xpp3Dom toXpp3Dom(PlexusConfiguration configuration) {
+        Xpp3Dom dom = new Xpp3Dom(configuration.getName());
+        dom.setValue(configuration.getValue(null));
+        for (String attribute : configuration.getAttributeNames()) {
+            dom.setAttribute(attribute, configuration.getAttribute(attribute, null));
+        }
+        for (PlexusConfiguration child : configuration.getChildren()) {
+            dom.addChild(toXpp3Dom(child));
+        }
+        return dom;
+    }
+
+    // ------------------------------------------------------------------------
+    // Utilities
+    // ------------------------------------------------------------------------
+
+    /**
+     * Removes the source roots added since the snapshot, through the MavenProject method when available (recent Maven 3.9.x and Maven 4 warn
+     * about, or forbid, modifying the list itself), and through the list otherwise.
+     */
+    private void removeAddedRoots(List<String> roots, Set<String> before, String removeMethod) {
+        List<String> added = roots.stream().filter(root -> !before.contains(root)).collect(Collectors.toList());
+        for (String root : added) {
+            try {
+                MavenProject.class.getMethod(removeMethod, String.class).invoke(project, root);
+            } catch (NoSuchMethodException e) {
+                roots.remove(root);
+            } catch (ReflectiveOperationException e) {
+                getLog().warn("Cannot remove the source root " + root + ": " + e);
+            }
         }
     }
 

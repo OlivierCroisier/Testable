@@ -92,6 +92,18 @@
                                 </path>
                             </annotationProcessorPaths>
                             <generatedSourcesDirectory>${project.build.directory}/generated-test-sources/testable</generatedSourcesDirectory>
+                            <!-- Unlike the plugin, the compiler plugin fails on the types that only Lombok generates (Pizza.PizzaBuilder) -->
+                            <excludes>
+                                <exclude>**/lombok/Pizza.java</exclude>
+                            </excludes>
+                        </configuration>
+                    </execution>
+                    <execution>
+                        <id>default-testCompile</id>
+                        <configuration>
+                            <testExcludes>
+                                <testExclude>**/lombok/PizzaTest.java</testExclude>
+                            </testExcludes>
                         </configuration>
                     </execution>
                 </executions>

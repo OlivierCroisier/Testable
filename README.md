@@ -169,7 +169,7 @@ Generic classes keep their type parameters and bounds: `Box<T extends Comparable
 - Inherited fields, which the interface of the testable direct superclass exposes (see [Inheritance](#inheritance)).
 - Fields that hide an inherited field of another type, reported with a `WARNING`: the interface could not declare both accessors.
 - Fields whose type cannot be referenced from the generated interface, such as a `private` nested class, a local or anonymous class, or a non-public class from another package. The processor reports these with a `NOTE`.
-- Fields whose type cannot be resolved. If another annotation processor might still generate the type, the class is deferred to a later round. If the type is still unresolved in the last round, the field is dropped with a `WARNING`.
+- Fields whose type cannot be resolved, dropped with a `WARNING`. With the Maven plugin, this only happens for types that Lombok generates in memory (see [Other annotation processors](#other-annotation-processors)).
 
 #### Methods
 
@@ -199,7 +199,7 @@ Exceptions thrown by the method propagate unchanged, with no `InvocationTargetEx
 - The accessors, `equals()`, `hashCode()` and `toString()` of records, even when written in the source: the annotation processing API cannot tell them from the generated ones. They are public anyway, and the record components are exposed through their fields' types.
 - Methods whose return or parameter types cannot be referenced from the generated interface (same rules as fields), reported with a `NOTE`.
 - Methods with a parameter typed by a type variable whose bounds cannot be expressed in the interface, such as `<K extends PrivateKey> void take(K key)`. The interface's parameter types would erase differently from the class's, and the agent finds the method by its erased parameter types. These are reported with a `NOTE`.
-- Methods whose signature cannot be resolved, handled like fields (deferred, then dropped with a `WARNING`).
+- Methods whose signature cannot be resolved, dropped with a `WARNING` like fields.
 
 #### Inheritance
 
@@ -308,13 +308,50 @@ The rest of the build, including the application's own annotation processors suc
 
 ### `generate` goal
 
-The `generate` goal runs in `generate-test-sources` by default. It runs javac over the main sources with `-proc:only` and the Testable processor alone, using the project's compile classpath, `maven.compiler.release` and source encoding. The interfaces are written to `target/generated-test-sources/testable` and added to the test sources. They never reach `target/classes` or the production jar. Misplaced `@Testable` annotations fail this goal.
+The `generate` goal runs in `generate-test-sources` by default. It runs the `compile` goal of the project's own `maven-compiler-plugin` over the main sources. That goal uses the same configuration as the main compilation: the goal's defaults, then the plugin's configuration, then the `default-compile` execution's configuration. So the compiler, JDK toolchain, release, encoding, classpath and compiler arguments are the same as in production. Only the annotation processing is changed:
+
+| Parameter | Value in the `generate` pass |
+|---|---|
+| `proc` | `only`: nothing is compiled |
+| `annotationProcessorPaths`, `annotationProcessors` | The Testable processor alone. The application's processors don't run again |
+| `generatedSourcesDirectory` | The `outputDirectory` of the `generate` goal |
+| `outputDirectory` | An empty directory under `target/testable`, so that the compiler never skips the pass as up to date |
+| `failOnError`, `failOnWarning` | `false`: only the Testable processor's own errors fail the goal (see below) |
+| `showWarnings`, `skipMain` | `true`, `false` |
+| `compilerArgs` | The project's, without the arguments about the processors it replaces (`-processor`, `-processorpath`, `--processor-path`, `--processor-module-path`, `-s` and their values; `-proc:*`, `-Xplugin:*`, `-A*`), plus the Testable processor's options |
+
+The pass runs under its own execution id, `testable-generate`, so the incremental build state of the main compilation is left untouched. The goal also undoes what the `compile` goal changes in the project: it adds its generated sources directory to the main sources, and makes its output directory the project artifact's file.
+
+The goal fails if the project's `maven-compiler-plugin` lacks one of these parameters. Tested with:
+- versions 3.15.0 (Maven 3.9.16's default binding) and 3.16.0;
+- in-process and forked javac;
+- a JDK toolchain.
+
+Maven 4, `maven-compiler-plugin` 4.x, `module-info.java` projects and the Eclipse compiler are untested.
+
+The processor runs on the JDK that compiles the project, which is the toolchain's JDK if there is one. **Type-use annotations need JDK 22 or later**: `List<@Testable Line>` and `extends @Testable Base` work only when the project is compiled with JDK 22+. Before JDK 22, javac didn't properly expose type-use annotations to annotation processors ([JDK-8225377](https://bugs.openjdk.org/browse/JDK-8225377)). With those JDKs, these annotations are silently ignored, and the classes they designate are not made testable. Annotations on the fields, methods and classes themselves work with every JDK.
+
+With a forked compiler (`fork`, toolchains), `maven-compiler-plugin` logs the processor's notes (such as "not accessible from the Testable interface, field ignored") as `[ERROR]` lines. They don't fail the goal.
+
+The interfaces are written to `target/generated-test-sources/testable` and added to the test sources. They never reach `target/classes` or the production jar. Misplaced `@Testable` annotations fail this goal.
 
 Only problems are reported by default. With `-Dtestable.verbose`, the processor also reports each generated interface (processor option `-Atestable.verbose`, for builds without the plugin).
 
 The output directory is emptied first, so interfaces of deleted classes do not linger. It must not be `generated-test-sources/test-annotations`, because `testCompile` empties that directory before compiling.
 
-Maven must run on a JDK, not a JRE.
+### Other annotation processors
+
+The application's own processors (Lombok, MapStruct...) run as usual during the main compilation, and never during `generate`. The Testable processor relies on this setup:
+
+- **It must run alone, after the main compilation**, in its own `-proc:only` pass over the main sources. It does everything in the first round: since no other processor runs in that pass, later rounds could not resolve any more types. Running `testable:generate` on its own after a `clean` would not see the types generated by the other processors. Registering the Testable processor in the main compilation, next to the other processors, is not supported. It would also put the interfaces into `target/classes`.
+- **Types that other processors generate in separate files** (MapStruct's mapper implementations, Immutables...) are resolved from `target/classes`. Fields, methods and superclasses using them are exposed normally, and `@Testable` can make them testable.
+- **Lombok rewrites the classes in memory**, so its output is not in the sources that `generate` reads. The members it generates (getters, `builder()`...) are not exposed, which is fine since they are public. Members whose type or signature uses a type it generates, such as the nested `FooBuilder` of `@Builder`, are dropped with a `WARNING`. The compiler reports these types as errors in this pass.
+
+The `generate` goal only fails on the errors reported by the Testable processor itself, such as a misplaced `@Testable`, or if the compiler could not run the processor to completion. The processor writes its errors to a report file (`target/testable/report.txt`, processor option `-Atestable.report`), so this works whatever the compiler, and even when it runs in a separate process (`fork`, toolchains). The goal's failure message lists these errors.
+
+The compiler's own errors don't fail the goal. `maven-compiler-plugin` still logs them as `[ERROR]` lines, for example `cannot find symbol` for a type that Lombok generates. The processor drops the members concerned with a `WARNING`, and the goal ends with a summary of how many were dropped. If they are not about types generated in memory, the main sources were probably not compiled first.
+
+These errors never affect the application. The `generate` pass compiles no classes: the class files come from the main compilation, and only the interfaces lack the dropped members. Tests that call them fail to compile.
 
 ### `prepare-agent` goal
 
@@ -339,6 +376,8 @@ If the build configures its own `argLine`, for example for JaCoCo, that `argLine
 - `maven-dependency-plugin`'s `properties` goal for the agent jar's path,
 - a surefire `argLine`.
 
+The processor's execution must keep its own `annotationProcessorPaths`, limited to the Testable processor, and the application's processors must be configured on `default-compile` only. Otherwise they run again in the processor's pass, and write their files next to the interfaces. The `generate` goal turns off `failOnError` and reads the processor's report. This execution can't do that: it fails on any compiler error, and turning off `failOnError` would hide the processor's errors too. So a class whose signatures use a type generated by Lombok must be excluded from that execution, as `pom-noplugin.xml` does for `Pizza`.
+
 ## Building
 
 Testable requires Java 17 or later.
@@ -354,6 +393,7 @@ mvn test
 
 ## Limitations
 
+- Type-use annotations (`List<@Testable Line>`, `extends @Testable Base`) need the project to be compiled with JDK 22 or later. With earlier JDKs, they are silently ignored ([JDK-8225377](https://bugs.openjdk.org/browse/JDK-8225377), see the [`generate` goal](#generate-goal)).
 - Classes in the default package are not supported.
 - Interfaces, annotation types, inner (non-static nested), local and anonymous classes are not supported.
 - Enums, records and `final` classes must be cast through `Object`, as in `(TestableColor) (Object) Color.RED`. Otherwise javac rejects the cast, because it knows that such a type cannot implement the interface.
